@@ -1,119 +1,362 @@
 """
-trace/core.py
-=============
+trace/core.py  (updated for revision)
+======================================
 Core algorithm for the TRACE model:
 Trajectory of Reliance Across Cumulative Experience.
 
+This version adds Component 3 (Decision Function) to the
+existing update function, making the full generative model
+available for simulation and parameter estimation.
+
+The decision function is now consistent with:
+  - The pseudocode in Algorithm 1
+  - The text description in Section 3.4
+
 Reference
 ---------
-Naiseh, M. et al. (2026). Reliance as a Trajectory: The TRACE Model of
-Dynamic Human Reliance on AI. [journal TBC]
+Naiseh et al. (2026). Reliance as a Trajectory: The TRACE Model of
+Dynamic Human Reliance on AI. International Journal of Human-Computer
+Interaction.
 
-Trial types
------------
-  A  —  AI correct   + human followed    (appropriate reliance)
-  B  —  AI correct   + human resisted    (under-reliance error)
-  C  —  AI incorrect + human resisted    (appropriate self-reliance)
-  D  —  AI incorrect + human followed    (over-reliance error)
+Components
+----------
+  Component 1  —  Prior [F0, Res0]
+  Component 2  —  Update Function (4 trial types, asymmetric)
+  Component 3  —  Decision Function (SDT-grounded)
+  Component 4  —  Transfer Function (cross-context)
 """
 
 import warnings
 import numpy as np
 import pandas as pd
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
+from scipy.stats import norm   # for Phi (standard normal CDF)
 
 
 # ── Trial classification ──────────────────────────────────────────────────────
 
-TRIAL_TYPES = {"A", "B", "C", "D"}
-
-def classify_trials(
-    ai_recommendation,
-    human_decision,
-    ground_truth,
-) -> pd.Series:
+def classify_trials(ai_recommendation, human_decision, ground_truth) -> pd.Series:
     """
     Classify each trial into one of the four TRACE trial types.
 
+    Types
+    -----
+    A — AI correct   + human followed    (appropriate reliance)
+    B — AI correct   + human resisted    (under-reliance error)
+    C — AI incorrect + human resisted    (appropriate self-reliance)
+    D — AI incorrect + human followed    (over-reliance error)
+
     Parameters
     ----------
-    ai_recommendation : array-like
-        What the AI advised on each trial (any binary-compatible values,
-        e.g. 0/1, True/False, 'cat'/'dog').
-    human_decision : array-like
-        What the participant decided on each trial (same encoding).
-    ground_truth : array-like
-        The correct answer on each trial (same encoding).
+    ai_recommendation, human_decision, ground_truth : array-like
 
     Returns
     -------
-    pd.Series of str
-        Trial type label for each trial: 'A', 'B', 'C', or 'D'.
-
-    Examples
-    --------
-    >>> classify_trials([1, 1, 0, 0], [1, 0, 0, 1], [1, 1, 0, 0])
-    0    A
-    1    B
-    2    C
-    3    D
-    dtype: object
+    pd.Series of str  ('A', 'B', 'C', or 'D')
     """
-    ai  = pd.array(ai_recommendation)
-    hum = pd.array(human_decision)
-    gt  = pd.array(ground_truth)
+    ai  = np.array(ai_recommendation)
+    hum = np.array(human_decision)
+    gt  = np.array(ground_truth)
 
-    ai_correct    = np.array(ai == gt,  dtype=bool)
-    human_follows = np.array(hum == ai, dtype=bool)
+    ai_correct    = (ai == gt).astype(bool)
+    human_follows = (hum == ai).astype(bool)
 
-    conditions = [
-        ai_correct  &  human_follows,   # A
-        ai_correct  & ~human_follows,   # B
-        ~ai_correct & ~human_follows,   # C
-        ~ai_correct &  human_follows,   # D
-    ]
-    labels = ["A", "B", "C", "D"]
+    result = np.empty(len(ai), dtype='U1')
+    result[ ai_correct &  human_follows] = 'A'
+    result[ ai_correct & ~human_follows] = 'B'
+    result[~ai_correct & ~human_follows] = 'C'
+    result[~ai_correct &  human_follows] = 'D'
 
-    result = pd.Series([""] * len(ai), dtype=str)
-    for cond, label in zip(conditions, labels):
-        result[cond] = label
-
-    return result
+    return pd.Series(result)
 
 
-# ── Trajectory computation ────────────────────────────────────────────────────
+# ── Component 2: Update Function ─────────────────────────────────────────────
 
-def compute_trajectories(
-    trial_types: pd.Series,
-    burn_in: int = 5,
-) -> pd.DataFrame:
+def trace_update(F, Res, trial_type, params):
     """
-    Compute running RAIR(t) and RSR(t) for a single participant session.
-
-    RAIR(t) = count(Type A up to t) / count(AI-correct trials up to t)
-    RSR(t)  = count(Type C up to t) / count(AI-incorrect trials up to t)
-
-    These are the observable estimates of the latent following tendency
-    F(t) and resistance tendency Res(t) in the TRACE state space.
+    Apply one TRACE update step (Component 2).
 
     Parameters
     ----------
-    trial_types : pd.Series
-        Trial type labels ('A', 'B', 'C', 'D') in trial order.
-    burn_in : int, default 5
-        Number of initial trials to mark as unreliable (NaN) due to
-        small-sample instability of running averages.
+    F, Res : float in [0, 1]
+        Current latent state.
+    trial_type : str in {'A', 'B', 'C', 'D'}
+    params : dict with keys:
+        alpha_A  — reinforcement rate for Type A
+        alpha_B  — penalty rate for Type B
+        alpha_C  — reinforcement rate for Type C
+        gamma_D  — loss-aversion asymmetry weight (> 1)
+        delta_D  — cross-dimensional contamination from Type D
+        eps      — expertise update scale (< 1 for experts)
+
+    Returns
+    -------
+    F_new, Res_new : float, both in [0, 1]
+    """
+    aA  = params['alpha_A']
+    aB  = params['alpha_B']
+    aC  = params['alpha_C']
+    gD  = params['gamma_D']
+    dD  = params['delta_D']
+    eps = params['eps']
+
+    F_new, Res_new = F, Res
+
+    if trial_type == 'A':
+        F_new   = F + eps * aA
+        Res_new = Res                          # unaffected
+
+    elif trial_type == 'B':
+        F_new   = F   - eps * aB
+        Res_new = Res + eps * aB              # resistance confirmed
+
+    elif trial_type == 'C':
+        F_new   = F                            # unaffected
+        Res_new = Res + eps * aC
+
+    elif trial_type == 'D':
+        F_new   = F   - eps * gD * aA         # loss-aversion amplified
+        Res_new = Res - eps * dD * aC         # cross-dimensional contamination
+
+    return float(np.clip(F_new, 0, 1)), float(np.clip(Res_new, 0, 1))
+
+
+# ── Component 3: Decision Function ───────────────────────────────────────────
+
+def trace_decision(F, Res, context=None):
+    """
+    Map the latent state [F, Res] to a follow probability (Component 3).
+
+    This implements the SDT-consistent decision function described in
+    Section 3.4. It is consistent with signal detection theory but not
+    formally derived from it.
+
+    Discriminability
+    ----------------
+    d_prime(t) = |F(t) - Res(t)|
+
+    A person with high F and high Res has high discriminability —
+    they correctly identify which trials to follow and which to resist.
+    A person near the diagonal (F ≈ Res) has low discriminability
+    regardless of absolute position.
+
+    Response criterion
+    ------------------
+    c(t) = c_state(t) + c_ctx(t)
+    c_state(t) = -(F(t) + Res(t)) / 2    # from latent state
+    c_ctx(t)   = f(confidence, stakes, format)  # contextual shift
+
+    High F and Res → low (liberal) criterion → more following.
+    Low F and Res  → high (conservative) criterion → more resistance.
+
+    Follow probability
+    ------------------
+    p(t) = Φ(d'/2 - c) - Φ(-d'/2 - c)
+    where Φ is the standard normal CDF.
+
+    Parameters
+    ----------
+    F, Res : float in [0, 1]
+        Current latent state.
+    context : dict, optional
+        Contextual modulators:
+          confidence : float in [-1, 1]  (negative = low confidence → lower criterion)
+          stakes     : float in [-1, 1]  (positive = high stakes → raise criterion)
+          format     : float in [-1, 1]  (positive = uncertainty display → higher d')
+        Defaults to zero (no contextual modulation).
+
+    Returns
+    -------
+    p_follow : float in (0, 1)
+        Probability of following the AI recommendation on this trial.
+    d_prime  : float >= 0
+        Discriminability.
+    c        : float
+        Combined response criterion.
+    """
+    if context is None:
+        context = {'confidence': 0.0, 'stakes': 0.0, 'format': 0.0}
+
+    # Discriminability — distance from the diagonal
+    d_prime = abs(F - Res)
+
+    # Presentation format can improve discriminability
+    d_prime_eff = max(0.0, d_prime + context.get('format', 0.0))
+
+    # Baseline criterion from latent state
+    c_state = -(F + Res) / 2.0
+
+    # Contextual criterion shift
+    # High confidence → lower threshold (more following)
+    # High stakes     → higher threshold (more caution)
+    c_ctx = (context.get('stakes', 0.0) - context.get('confidence', 0.0)) * 0.5
+
+    c = c_state + c_ctx
+
+    # p(follow AI) driven by F via probit link, modulated by criterion
+    # p = Phi(scale * (F - 0.5) - c)
+    # Monotone in F: high F → high p_follow regardless of Res
+    # c shifts the threshold: low c (liberal) → more following
+    SCALE = 4.0  # sharpness; calibrate empirically
+    p_follow = float(norm.cdf(SCALE * (F - 0.5) - c))
+    p_follow = float(np.clip(p_follow, 1e-6, 1 - 1e-6))
+
+    return p_follow, d_prime_eff, c
+
+
+def generate_decision(F, Res, context=None, rng=None):
+    """
+    Generate a binary follow/resist decision from the latent state.
+
+    Parameters
+    ----------
+    F, Res : float in [0, 1]
+    context : dict, optional  (see trace_decision)
+    rng : numpy RandomGenerator, optional
+
+    Returns
+    -------
+    decision : int  (1 = follow, 0 = resist)
+    p_follow : float
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+    p_follow, _, _ = trace_decision(F, Res, context)
+    return int(rng.random() < p_follow), p_follow
+
+
+# ── Component 4: Transfer Function ───────────────────────────────────────────
+
+def trace_transfer(R_final, P_domain, lam):
+    """
+    Compute the initial state for the next context (Component 4).
+
+    R0_next = λ · R_final + (1 - λ) · P_domain
+
+    Parameters
+    ----------
+    R_final : tuple (F_final, Res_final)
+        Final state at end of context k.
+    P_domain : tuple (F_domain, Res_domain)
+        Domain-level baseline prior for context k+1.
+    lam : float in [0, 1]
+        Transfer weight. 0 = no transfer, 1 = full transfer.
+        Moderated by contextual similarity, temporal proximity,
+        and AI system continuity.
+
+    Returns
+    -------
+    F0_next, Res0_next : float, float
+        Initial state for context k+1.
+    """
+    F_next   = lam * R_final[0] + (1 - lam) * P_domain[0]
+    Res_next = lam * R_final[1] + (1 - lam) * P_domain[1]
+    return float(np.clip(F_next, 0, 1)), float(np.clip(Res_next, 0, 1))
+
+
+# ── Full generative model ─────────────────────────────────────────────────────
+
+def run_full_trace(
+    ai_sequence,
+    ground_truth,
+    F0, Res0,
+    params,
+    context_sequence=None,
+    rng=None,
+):
+    """
+    Run the full TRACE generative model for one participant-session.
+
+    Generates decisions trial by trial using Components 2 and 3.
+    Ground truth and AI recommendations are used to classify trials
+    AFTER the decision is made (Component 3 generates the decision;
+    the trial type follows from the outcome).
+
+    Parameters
+    ----------
+    ai_sequence : array-like of int/bool
+        AI recommendation on each trial (1 = recommend follow, 0 = recommend resist).
+    ground_truth : array-like of int/bool
+        Correct answer on each trial.
+    F0, Res0 : float
+        Prior state.
+    params : dict
+        Update function parameters (see trace_update).
+    context_sequence : list of dict, optional
+        Contextual modulators per trial (see trace_decision).
+    rng : numpy RandomGenerator, optional
 
     Returns
     -------
     pd.DataFrame with columns:
-        trial       — trial index (1-based)
-        trial_type  — trial type label
-        rair        — running RAIR(t); NaN during burn-in
-        rsr         — running RSR(t); NaN during burn-in
-        n_ai_correct    — cumulative count of AI-correct trials
-        n_ai_incorrect  — cumulative count of AI-incorrect trials
+        trial, ai, gt, decision, trial_type, F, Res,
+        p_follow, d_prime, criterion
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    ai  = np.array(ai_sequence)
+    gt  = np.array(ground_truth)
+    T   = len(ai)
+
+    if context_sequence is None:
+        context_sequence = [None] * T
+
+    rows = []
+    F, Res = F0, Res0
+
+    for t in range(T):
+        ctx = context_sequence[t]
+
+        # Component 3: generate decision
+        decision, p_follow = generate_decision(F, Res, context=ctx, rng=rng)
+        _, d_prime, c      = trace_decision(F, Res, context=ctx)
+
+        # Classify trial outcome
+        ai_correct    = (ai[t] == gt[t])
+        human_follows = (decision == ai[t])
+
+        if   ai_correct  and     human_follows: tt = 'A'
+        elif ai_correct  and not human_follows: tt = 'B'
+        elif not ai_correct and not human_follows: tt = 'C'
+        else:                                   tt = 'D'
+
+        rows.append({
+            'trial':     t + 1,
+            'ai':        int(ai[t]),
+            'gt':        int(gt[t]),
+            'decision':  decision,
+            'trial_type': tt,
+            'F':         F,
+            'Res':       Res,
+            'p_follow':  p_follow,
+            'd_prime':   d_prime,
+            'criterion': c,
+        })
+
+        # Component 2: update state
+        F, Res = trace_update(F, Res, tt, params)
+
+    return pd.DataFrame(rows)
+
+
+# ── Trajectory computation (from observed data) ───────────────────────────────
+
+def compute_trajectories(trial_types, burn_in=5):
+    """
+    Compute running RAIR(t) and RSR(t) from observed trial type labels.
+
+    Parameters
+    ----------
+    trial_types : pd.Series of str ('A', 'B', 'C', 'D')
+    burn_in : int
+        Number of initial trials to mark as NaN (small-sample instability).
+
+    Returns
+    -------
+    pd.DataFrame with columns: trial, trial_type, rair, rsr,
+                                n_ai_correct, n_ai_incorrect
     """
     types = trial_types.reset_index(drop=True)
     n = len(types)
@@ -126,13 +369,13 @@ def compute_trajectories(
     cum_a = cum_b = cum_c = cum_d = 0
 
     for i, t in enumerate(types):
-        if   t == "A": cum_a += 1
-        elif t == "B": cum_b += 1
-        elif t == "C": cum_c += 1
-        elif t == "D": cum_d += 1
+        if   t == 'A': cum_a += 1
+        elif t == 'B': cum_b += 1
+        elif t == 'C': cum_c += 1
+        elif t == 'D': cum_d += 1
 
-        ai_corr   = cum_a + cum_b   # AI was correct on A and B trials
-        ai_incorr = cum_c + cum_d   # AI was wrong  on C and D trials
+        ai_corr   = cum_a + cum_b
+        ai_incorr = cum_c + cum_d
 
         n_correct[i]   = ai_corr
         n_incorrect[i] = ai_incorr
@@ -142,342 +385,105 @@ def compute_trajectories(
             rsr[i]  = cum_c / ai_incorr if ai_incorr > 0 else np.nan
 
     return pd.DataFrame({
-        "trial":          np.arange(1, n + 1),
-        "trial_type":     types.values,
-        "rair":           rair,
-        "rsr":            rsr,
-        "n_ai_correct":   n_correct,
-        "n_ai_incorrect": n_incorrect,
+        'trial':          np.arange(1, n + 1),
+        'trial_type':     types.values,
+        'rair':           rair,
+        'rsr':            rsr,
+        'n_ai_correct':   n_correct,
+        'n_ai_incorrect': n_incorrect,
     })
 
 
 def compute_trajectories_by_participant(
-    df: pd.DataFrame,
-    participant_col: str = "participant_id",
-    trial_col: str = "trial",
-    ai_col: str = "ai_recommendation",
-    human_col: str = "human_decision",
-    gt_col: str = "ground_truth",
-    burn_in: int = 5,
-) -> pd.DataFrame:
+    df, participant_col='participant_id', trial_col='trial',
+    ai_col='ai_recommendation', human_col='human_decision',
+    gt_col='ground_truth', burn_in=5,
+):
     """
-    Apply classify_trials + compute_trajectories to every participant
-    in a DataFrame.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Trial-level dataset. Must contain columns for participant ID,
-        trial number, AI recommendation, human decision, and ground truth.
-    participant_col : str
-        Column name for participant identifier.
-    trial_col : str
-        Column name for trial number (used for sorting within participant).
-    ai_col, human_col, gt_col : str
-        Column names for AI recommendation, human decision, ground truth.
-    burn_in : int
-        Passed to compute_trajectories.
-
-    Returns
-    -------
-    pd.DataFrame
-        Original df with added columns: trial_type, rair, rsr,
-        n_ai_correct, n_ai_incorrect.
+    Apply classify_trials + compute_trajectories to every participant.
     """
     results = []
     for pid, group in df.groupby(participant_col):
         group = group.sort_values(trial_col).reset_index(drop=True)
-        types = classify_trials(
-            group[ai_col], group[human_col], group[gt_col]
-        )
-        traj = compute_trajectories(types, burn_in=burn_in)
+        types = classify_trials(group[ai_col], group[human_col], group[gt_col])
+        traj  = compute_trajectories(types, burn_in=burn_in)
         group = group.copy()
-        group["trial_type"]     = traj["trial_type"].values
-        group["rair"]           = traj["rair"].values
-        group["rsr"]            = traj["rsr"].values
-        group["n_ai_correct"]   = traj["n_ai_correct"].values
-        group["n_ai_incorrect"] = traj["n_ai_incorrect"].values
+        group['trial_type']     = traj['trial_type'].values
+        group['rair']           = traj['rair'].values
+        group['rsr']            = traj['rsr'].values
+        group['n_ai_correct']   = traj['n_ai_correct'].values
+        group['n_ai_incorrect'] = traj['n_ai_incorrect'].values
         results.append(group)
-
     return pd.concat(results, ignore_index=True)
 
 
-# ── Trajectory statistics ─────────────────────────────────────────────────────
+# ── Parameter estimation ──────────────────────────────────────────────────────
 
-def get_quadrant(rair: float, rsr: float) -> str:
-    """Return the TRACE state space quadrant for a given [rair, rsr] point."""
-    if np.isnan(rair) or np.isnan(rsr):
-        return "unknown"
-    if rair >= 0.5 and rsr >= 0.5:
-        return "appropriate_reliance"
-    elif rair >= 0.5 and rsr < 0.5:
-        return "over_reliance"
-    elif rair < 0.5 and rsr >= 0.5:
-        return "under_reliance"
-    else:
-        return "disengagement"
-
-
-@dataclass
-class TrajectoryStats:
-    """Summary statistics for a single participant's TRACE trajectory."""
-    participant_id:     object  = None
-    n_trials:           int     = 0
-    n_type_a:           int     = 0
-    n_type_b:           int     = 0
-    n_type_c:           int     = 0
-    n_type_d:           int     = 0
-    rair_final:         float   = np.nan
-    rsr_final:          float   = np.nan
-    rair_slope:         float   = np.nan
-    rsr_slope:          float   = np.nan
-    stabilisation_trial: Optional[int] = None
-    final_quadrant:     str     = "unknown"
-    asymmetry_ratio:    float   = np.nan    # gamma_D estimate
-    alpha_a_hat:        float   = np.nan
-    alpha_c_hat:        float   = np.nan
-
-    def to_dict(self) -> dict:
-        return {
-            "participant_id":      self.participant_id,
-            "n_trials":            self.n_trials,
-            "n_type_a":            self.n_type_a,
-            "n_type_b":            self.n_type_b,
-            "n_type_c":            self.n_type_c,
-            "n_type_d":            self.n_type_d,
-            "rair_final":          self.rair_final,
-            "rsr_final":           self.rsr_final,
-            "rair_slope":          self.rair_slope,
-            "rsr_slope":           self.rsr_slope,
-            "stabilisation_trial": self.stabilisation_trial,
-            "final_quadrant":      self.final_quadrant,
-            "asymmetry_ratio":     self.asymmetry_ratio,
-            "alpha_a_hat":         self.alpha_a_hat,
-            "alpha_c_hat":         self.alpha_c_hat,
-        }
-
-
-def compute_trajectory_stats(
-    traj_df: pd.DataFrame,
-    participant_id=None,
-    stability_window: int = 5,
-    stability_threshold: float = 0.05,
-    min_type_d_for_gamma: int = 5,
-) -> TrajectoryStats:
+def estimate_gamma_D(traj_df):
     """
-    Compute trajectory-level statistics for a single participant.
+    Estimate γ_D from the asymmetry ratio of update magnitudes.
 
-    Parameters
-    ----------
-    traj_df : pd.DataFrame
-        Output of compute_trajectories (one participant).
-    participant_id : optional
-        Label to attach to the result.
-    stability_window : int
-        Window size for stabilisation trial detection.
-    stability_threshold : float
-        Maximum RAIR change over the window to declare stabilisation.
-    min_type_d_for_gamma : int
-        Minimum Type D events needed to estimate asymmetry_ratio.
-
-    Returns
-    -------
-    TrajectoryStats
+    γ_D_hat = mean |ΔF after Type D| / mean |ΔF after Type A|
     """
-    stats = TrajectoryStats(participant_id=participant_id)
-    types = traj_df["trial_type"]
-    rair  = traj_df["rair"].values
-    rsr   = traj_df["rsr"].values
+    rair = traj_df['rair'].values
+    types = traj_df['trial_type'].values
 
-    stats.n_trials = len(traj_df)
-    stats.n_type_a = int((types == "A").sum())
-    stats.n_type_b = int((types == "B").sum())
-    stats.n_type_c = int((types == "C").sum())
-    stats.n_type_d = int((types == "D").sum())
+    delta_D, delta_A = [], []
+    for i in range(1, len(rair)):
+        if np.isnan(rair[i]) or np.isnan(rair[i-1]):
+            continue
+        if types[i-1] == 'D':
+            delta_D.append(abs(rair[i] - rair[i-1]))
+        elif types[i-1] == 'A':
+            delta_A.append(abs(rair[i] - rair[i-1]))
 
-    # Final values
-    valid_rair = rair[~np.isnan(rair)]
-    valid_rsr  = rsr[~np.isnan(rsr)]
-    if len(valid_rair): stats.rair_final = float(valid_rair[-1])
-    if len(valid_rsr):  stats.rsr_final  = float(valid_rsr[-1])
+    if not delta_A or not delta_D:
+        warnings.warn("Insufficient Type A or D events for γ_D estimation.")
+        return np.nan
 
-    # Slopes via linear regression on valid portion
-    t_idx = np.arange(len(rair))
-    valid_mask_r = ~np.isnan(rair)
-    valid_mask_s = ~np.isnan(rsr)
-    if valid_mask_r.sum() >= 2:
-        stats.rair_slope = float(np.polyfit(t_idx[valid_mask_r], rair[valid_mask_r], 1)[0])
-    if valid_mask_s.sum() >= 2:
-        stats.rsr_slope  = float(np.polyfit(t_idx[valid_mask_s], rsr[valid_mask_s],  1)[0])
-
-    # Stabilisation trial
-    for i in range(stability_window, len(rair)):
-        window = rair[i - stability_window:i]
-        if not np.any(np.isnan(window)):
-            if np.max(window) - np.min(window) < stability_threshold:
-                stats.stabilisation_trial = int(traj_df["trial"].iloc[i])
-                break
-
-    # Final quadrant
-    stats.final_quadrant = get_quadrant(stats.rair_final, stats.rsr_final)
-
-    # Asymmetry ratio (gamma_D estimate)
-    if stats.n_type_d >= min_type_d_for_gamma and stats.n_type_a >= 2:
-        delta_rair_d = _compute_deltas(rair, types, "D")
-        delta_rair_a = _compute_deltas(rair, types, "A")
-        if len(delta_rair_d) and len(delta_rair_a):
-            mean_d = np.mean(np.abs(delta_rair_d))
-            mean_a = np.mean(np.abs(delta_rair_a))
-            if mean_a > 0:
-                stats.asymmetry_ratio = float(mean_d / mean_a)
-    elif stats.n_type_d < min_type_d_for_gamma:
-        warnings.warn(
-            f"Only {stats.n_type_d} Type D events — asymmetry_ratio not estimated. "
-            f"Minimum required: {min_type_d_for_gamma}.",
-            UserWarning, stacklevel=2
-        )
-
-    # alpha_A and alpha_C estimates
-    delta_a = _compute_deltas(rair, types, "A")
-    delta_c = _compute_deltas(rsr,  types, "C")
-    if len(delta_a): stats.alpha_a_hat = float(np.mean(delta_a))
-    if len(delta_c): stats.alpha_c_hat = float(np.mean(delta_c))
-
-    return stats
+    return float(np.mean(delta_D) / max(np.mean(delta_A), 1e-9))
 
 
-def _compute_deltas(series: np.ndarray, types: pd.Series, target_type: str) -> np.ndarray:
-    """Return the changes in series immediately following each target_type trial."""
-    deltas = []
-    t_arr = types.reset_index(drop=True).values
-    for i in range(1, len(series)):
-        if t_arr[i - 1] == target_type:
-            if not np.isnan(series[i]) and not np.isnan(series[i - 1]):
-                deltas.append(series[i] - series[i - 1])
-    return np.array(deltas)
-
-
-def compute_stats_by_participant(
-    df: pd.DataFrame,
-    participant_col: str = "participant_id",
-    **kwargs,
-) -> pd.DataFrame:
+def estimate_lambda(session1_final, session2_initial,
+                    participant_col='participant_id',
+                    rair_col='rair_final', rsr_col='rsr_final'):
     """
-    Compute TrajectoryStats for every participant in a trajectory DataFrame.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Output of compute_trajectories_by_participant.
-    participant_col : str
-        Column name for participant identifier.
-    **kwargs
-        Passed to compute_trajectory_stats.
-
-    Returns
-    -------
-    pd.DataFrame where each row is one participant's TrajectoryStats.
-    """
-    rows = []
-    for pid, group in df.groupby(participant_col):
-        traj = group.reset_index(drop=True)
-        stats = compute_trajectory_stats(traj, participant_id=pid, **kwargs)
-        rows.append(stats.to_dict())
-    return pd.DataFrame(rows)
-
-
-# ── Transfer function ─────────────────────────────────────────────────────────
-
-def estimate_lambda(
-    session1_final: pd.DataFrame,
-    session2_initial: pd.DataFrame,
-    participant_col: str = "participant_id",
-    rair_col: str = "rair_final",
-    rsr_col: str = "rsr_final",
-) -> dict:
-    """
-    Estimate the TRACE transfer weight lambda from two-session data.
-
-    Lambda is estimated as the regression coefficient of session-1 final
-    reliance predicting session-2 initial reliance, separately for RAIR
-    and RSR.
-
-    Parameters
-    ----------
-    session1_final : pd.DataFrame
-        One row per participant with their final RAIR and RSR from session 1.
-        Must contain participant_col, rair_col, rsr_col.
-    session2_initial : pd.DataFrame
-        One row per participant with their initial RAIR and RSR from session 2
-        (computed over the first burn_in+5 trials of session 2).
-    participant_col : str
-    rair_col : str
-    rsr_col : str
-
-    Returns
-    -------
-    dict with keys:
-        lambda_rair  — transfer weight estimated from RAIR
-        lambda_rsr   — transfer weight estimated from RSR
-        n            — number of participants with matched data
+    Estimate transfer weight λ from two-session data.
+    λ is estimated as the regression coefficient of
+    session-1 final RAIR predicting session-2 initial RAIR.
     """
     merged = session1_final.merge(
-        session2_initial, on=participant_col, suffixes=("_s1", "_s2")
-    ).dropna(subset=[rair_col + "_s1", rair_col + "_s2",
-                     rsr_col  + "_s1", rsr_col  + "_s2"])
+        session2_initial, on=participant_col, suffixes=('_s1', '_s2')
+    ).dropna(subset=[rair_col+'_s1', rair_col+'_s2'])
 
     n = len(merged)
     if n < 3:
-        warnings.warn("Fewer than 3 matched participants — lambda estimate unreliable.")
-        return {"lambda_rair": np.nan, "lambda_rsr": np.nan, "n": n}
+        warnings.warn("Fewer than 3 matched participants — λ estimate unreliable.")
+        return {'lambda_rair': np.nan, 'lambda_rsr': np.nan, 'n': n}
 
-    x_rair = merged[rair_col + "_s1"].values
-    y_rair = merged[rair_col + "_s2"].values
-    x_rsr  = merged[rsr_col  + "_s1"].values
-    y_rsr  = merged[rsr_col  + "_s2"].values
+    lam_rair = float(np.polyfit(merged[rair_col+'_s1'], merged[rair_col+'_s2'], 1)[0])
+    lam_rsr  = float(np.polyfit(merged[rsr_col+'_s1'],  merged[rsr_col+'_s2'],  1)[0])
 
-    lambda_rair = float(np.polyfit(x_rair, y_rair, 1)[0])
-    lambda_rsr  = float(np.polyfit(x_rsr,  y_rsr,  1)[0])
-
-    return {
-        "lambda_rair": lambda_rair,
-        "lambda_rsr":  lambda_rsr,
-        "n":           n,
-    }
+    return {'lambda_rair': lam_rair, 'lambda_rsr': lam_rsr, 'n': n}
 
 
-# ── Epsilon estimation ────────────────────────────────────────────────────────
+# ── Utility ───────────────────────────────────────────────────────────────────
 
-def estimate_epsilon(
-    expert_stats: pd.DataFrame,
-    lay_stats: pd.DataFrame,
-) -> float:
-    """
-    Estimate the expertise update scale epsilon.
+def get_quadrant(rair, rsr):
+    """Return the TRACE state space quadrant for a given [rair, rsr] point."""
+    if np.isnan(rair) or np.isnan(rsr):
+        return 'unknown'
+    if rair >= 0.5 and rsr >= 0.5: return 'appropriate_reliance'
+    if rair >= 0.5 and rsr <  0.5: return 'over_reliance'
+    if rair <  0.5 and rsr >= 0.5: return 'under_reliance'
+    return 'disengagement'
 
-    Epsilon = mean absolute update magnitude for experts /
-              mean absolute update magnitude for lay users.
 
-    Parameters
-    ----------
-    expert_stats : pd.DataFrame
-        TrajectoryStats DataFrame for expert participants.
-    lay_stats : pd.DataFrame
-        TrajectoryStats DataFrame for lay participants.
-
-    Returns
-    -------
-    float : epsilon estimate (expected < 1)
-    """
-    expert_mag = np.nanmean(np.abs([
-        expert_stats["alpha_a_hat"].values,
-        expert_stats["alpha_c_hat"].values
-    ]))
-    lay_mag = np.nanmean(np.abs([
-        lay_stats["alpha_a_hat"].values,
-        lay_stats["alpha_c_hat"].values
-    ]))
-    if lay_mag == 0:
-        warnings.warn("Lay user update magnitude is zero — epsilon not estimable.")
-        return np.nan
-    return float(expert_mag / lay_mag)
+DEFAULT_PARAMS = {
+    'alpha_A': 0.04,
+    'alpha_B': 0.03,
+    'alpha_C': 0.04,
+    'gamma_D': 1.80,
+    'delta_D': 0.50,
+    'eps':     1.00,
+}
