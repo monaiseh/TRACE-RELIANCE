@@ -134,25 +134,25 @@ def trace_decision(F, Res, context=None):
 
     Discriminability
     ----------------
-    d_prime(t) = |F(t) - Res(t)|
+    d_prime(t) = (F(t) + Res(t)) / 2
 
-    A person with high F and high Res has high discriminability —
-    they correctly identify which trials to follow and which to resist.
-    A person near the diagonal (F ≈ Res) has low discriminability
-    regardless of absolute position.
+    High F + high Res → high discriminability (appropriately reliant user).
+    Low F  + low Res  → low discriminability  (disengaged user).
+    Imbalanced state  → intermediate discriminability.
 
-    Response criterion
-    ------------------
+    Response bias
+    -------------
     c(t) = c_state(t) + c_ctx(t)
-    c_state(t) = -(F(t) + Res(t)) / 2    # from latent state
-    c_ctx(t)   = f(confidence, stakes, format)  # contextual shift
+    c_state(t) = -(F(t) - Res(t)) / 2    # directional bias from latent state
+    c_ctx(t)   = f(confidence, stakes, format)  # contextual modulation
 
-    High F and Res → low (liberal) criterion → more following.
-    Low F and Res  → high (conservative) criterion → more resistance.
+    High F relative to Res → liberal bias (negative c → more following).
+    High Res relative to F → conservative bias (positive c → more resistance).
+    F == Res               → no directional bias (c = 0).
 
     Follow probability
     ------------------
-    p(t) = Φ(d'/2 - c) - Φ(-d'/2 - c)
+    p(t) = Φ(d'(t) − c(t))
     where Φ is the standard normal CDF.
 
     Parameters
@@ -178,14 +178,20 @@ def trace_decision(F, Res, context=None):
     if context is None:
         context = {'confidence': 0.0, 'stakes': 0.0, 'format': 0.0}
 
-    # Discriminability — distance from the diagonal
-    d_prime = abs(F - Res)
+    # Discriminability — mean of both latent dimensions
+    # High F + high Res → high discriminability (appropriately reliant)
+    # Low F  + low Res  → low discriminability  (disengaged)
+    # Imbalanced (high F, low Res or vice versa) → intermediate
+    d_prime = (F + Res) / 2.0
 
     # Presentation format can improve discriminability
-    d_prime_eff = max(0.0, d_prime + context.get('format', 0.0))
+    d_prime_eff = float(np.clip(d_prime + context.get('format', 0.0), 0.0, 1.0))
 
-    # Baseline criterion from latent state
-    c_state = -(F + Res) / 2.0
+    # Response bias — signed difference between dimensions
+    # High F relative to Res → liberal bias (negative c → more following)
+    # High Res relative to F → conservative bias (positive c → more resistance)
+    # F == Res → no directional bias (c = 0)
+    c_state = -(F - Res) / 2.0
 
     # Contextual criterion shift
     # High confidence → lower threshold (more following)
@@ -194,12 +200,8 @@ def trace_decision(F, Res, context=None):
 
     c = c_state + c_ctx
 
-    # p(follow AI) driven by F via probit link, modulated by criterion
-    # p = Phi(scale * (F - 0.5) - c)
-    # Monotone in F: high F → high p_follow regardless of Res
-    # c shifts the threshold: low c (liberal) → more following
-    SCALE = 4.0  # sharpness; calibrate empirically
-    p_follow = float(norm.cdf(SCALE * (F - 0.5) - c))
+    # Follow probability via probit: p = Φ(d'(t) − c(t))
+    p_follow = float(norm.cdf(d_prime_eff - c))
     p_follow = float(np.clip(p_follow, 1e-6, 1 - 1e-6))
 
     return p_follow, d_prime_eff, c
