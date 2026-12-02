@@ -1,0 +1,20 @@
+# virtual environments
+.venv/
+venv/
+env/
+
+# the source data is not redistributed here: see the README
+data_sequential_paradigm.csv
+trace_trials_sequential.csv
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# analysis output
+*.log
+fig_fit.pdf
+fig_fit_preview.png

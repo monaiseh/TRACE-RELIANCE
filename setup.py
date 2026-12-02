@@ -2,11 +2,11 @@ from setuptools import setup, find_packages
 
 setup(
     name="trace-reliance",
-    version="0.1.0",
+    version="0.2.0",
     description="TRACE: Trajectory of Reliance Across Cumulative Experience",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
-    author="Naiseh et al.",
+    author="Mohammad Naiseh",
     packages=find_packages(),
     python_requires=">=3.8",
     install_requires=[

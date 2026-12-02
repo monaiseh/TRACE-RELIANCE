@@ -1,17 +1,89 @@
 # TRACE: Trajectory of Reliance Across Cumulative Experience
- 
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/)
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
- 
+
 A Python implementation of the **TRACE model** for analysing human reliance
-on AI in trial-level decision-making datasets.
- 
+on AI in trial-level decision-making datasets, together with the code that
+reproduces the empirical evaluation in the accompanying paper.
+
 > **Naiseh, M. (2026).** *Reliance as a Trajectory: The TRACE Model of
-> Dynamic Human Reliance on AI.* International Journal of Human-Computer
-> Interaction. (Under revision.)
- 
+> Dynamic Human Reliance on AI.* Manuscript under review.
+
+## Reproducing the evaluation
+
+The evaluation is a secondary analysis of a publicly available dataset:
+
+> Tejeda, H., Kumar, A., Smyth, P., & Steyvers, M. (2022). AI-assisted
+> decision-making: A cognitive modeling approach to infer latent reliance
+> strategies. *Computational Brain & Behavior*, 5, 491-508.
+> <https://doi.org/10.1007/s42113-022-00157-y>
+
+That data is deposited at <https://osf.io/9xbpu> and is **not redistributed
+here**. Download `data_sequential_paradigm.csv` from the deposit, then:
+
+```bash
+pip install -e .
+
+python analysis/tests_trace.py                       # 12 checks on the model
+python analysis/prep_tejeda.py data_sequential_paradigm.csv
+python analysis/fit_human_data.py trace_trials_sequential.csv --inspect
+python analysis/fit_human_data.py trace_trials_sequential.csv
+python analysis/fit_human_data.py trace_trials_sequential.csv --conflict-only
+python analysis/fit_difficulty.py trace_trials_sequential.csv
+python analysis/profile_gamma.py trace_trials_sequential.csv
+python analysis/make_fig_fit.py
+```
+
+`python analysis/fit_human_data.py --selftest` runs the whole pipeline on
+simulated data with no input file, which is the quickest way to check the
+install.
+
+### What you should see
+
+74 participants and 14,176 paired trials, of which 7,994 are conflict trials.
+Pooled over all advised trials, with log-loss and accuracy held out by
+five-fold cross-validation over participants:
+
+| model | k | AIC | BIC | log-loss | accuracy |
+|---|---|---|---|---|---|
+| M0 static SDT | 2 | 14297.2 | 14312.4 | 0.5071 | 0.764 |
+| M1 one-dimensional | 4 | 14155.7 | 14185.9 | 0.5017 | 0.762 |
+| M2 TRACE, gamma_D=1 | 10 | 13024.1 | 13099.7 | 0.4604 | 0.786 |
+| M3 TRACE | 11 | 12999.9 | 13083.0 | 0.4590 | 0.787 |
+
+The profile likelihood puts gamma_D at 0.200, with a 95% interval of roughly
+[0.001, 0.35]; fixing it at 1 costs 13.13 in log-likelihood.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `trace/model.py` | the canonical model: state, update rules, decision function, simulation, likelihood |
+| `trace/core.py` | dataframe-level helpers — trial classification, running RAIR/RSR, transfer, quadrants. Components 2 and 3 delegate to `trace/model.py` |
+| `trace/plot.py` | state-space and trajectory figures |
+| `analysis/` | the scripts that reproduce the paper's evaluation |
+| `examples/` | a worked notebook |
+| `trace_sim.py` | standalone simulations of the update function |
+
+## A note on version 0.2.0
+
+Version 0.1.0 emitted a single follow probability,
+`p = Phi(d' - c)` with `d' = (F + Res)/2` and `c = -(F - Res)/2`. Those two
+halves cancel: the expression reduces to `Phi(F - c_ctx)` and the resistance
+dimension drops out of the readout entirely, however the update rules move it.
+
+Version 0.2.0 emits the two correctness-conditioned rates the four trial types
+imply, `hit = Phi(d'/2 - c)` and `fa = Phi(-d'/2 - c)` with `d' = kappa(F + Res)`
+and `c = -eta(F - Res) + c_ctx`, so RAIR and RSR are the model's response rates.
+The update rules are now proportional to the distance from the bound rather
+than fixed increments, which removes an absorbing corner at (1, 1).
+`generate_decision` now requires `ai_correct`, since the response rate depends
+on it, and `run_full_trace` classifies the trial type from the emitted choice.
+Results from 0.1.0 will not reproduce under 0.2.0.
+
 ---
- 
+
 ## What is TRACE?
  
 Most reliance studies report aggregate scores — mean RAIR, mean WOA — that
@@ -71,12 +143,7 @@ df = pd.DataFrame({
 # Step 1: classify trials and compute trajectories
 traj_df = trace.compute_trajectories_by_participant(df)
  
-# Step 2: compute trajectory statistics
-stats_df = trace.compute_stats_by_participant(traj_df)
-print(stats_df[["participant_id", "rair_final", "rsr_final",
-                "final_quadrant", "asymmetry_ratio"]])
- 
-# Step 3: visualise
+# Step 2: visualise
 fig, ax = trace.plot_state_space(traj_df, participant_col="participant_id")
 fig.savefig("state_space.png", dpi=150, bbox_inches="tight")
 ```
@@ -139,8 +206,8 @@ and AI system continuity.
 |----------|-------------|
 | `classify_trials(ai, human, gt)` | Classify trials into types A–D |
 | `trace_update(F, Res, trial_type, params)` | Component 2 — one update step |
-| `trace_decision(F, Res, context=None)` | Component 3 — returns `(p_follow, d_prime, c)` |
-| `generate_decision(F, Res, context, rng)` | Sample a binary follow/resist decision |
+| `trace_decision(F, Res, context=None, params=None)` | Component 3 — returns `(hit, fa, d_prime, c)` |
+| `generate_decision(F, Res, ai_correct, context, rng, params)` | Sample a binary follow/resist decision |
 | `trace_transfer(R_final, P_domain, lam)` | Component 4 — initialise the next context |
 | `run_full_trace(...)` | Full generative model over a trial sequence |
  
@@ -150,9 +217,13 @@ and AI system continuity.
 |----------|-------------|
 | `compute_trajectories(trial_types)` | Running RAIR(t), RSR(t) for one participant |
 | `compute_trajectories_by_participant(df)` | Apply to a full dataset |
-| `compute_trajectory_stats(traj_df)` | Trajectory statistics for one participant |
-| `compute_stats_by_participant(df)` | Apply to a full dataset |
+| `estimate_gamma_D(traj_df)` | Asymmetry ratio from observed Type D events |
 | `get_quadrant(rair, rsr)` | Identify state space quadrant |
+
+`compute_trajectory_stats`, `compute_stats_by_participant` and
+`estimate_epsilon` are referenced by the example notebook and by two of the
+plotting functions but are not implemented. Use `analysis/fit_human_data.py`
+for participant-level quantities until they are.
  
 ### Parameter estimation
  
@@ -271,9 +342,8 @@ pytest tests/
   title   = {Reliance as a Trajectory: The {TRACE} Model of Dynamic
              Human Reliance on {AI}},
   author  = {Naiseh, Mohammad},
-  journal = {International Journal of Human-Computer Interaction},
   year    = {2026},
-  note    = {Under revision}
+  note    = {Manuscript under review}
 }
 ```
  

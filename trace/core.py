@@ -14,9 +14,8 @@ The decision function is now consistent with:
 
 Reference
 ---------
-Naiseh et al. (2026). Reliance as a Trajectory: The TRACE Model of
-Dynamic Human Reliance on AI. International Journal of Human-Computer
-Interaction.
+Naiseh, M. (2026). Reliance as a Trajectory: The TRACE Model of
+Dynamic Human Reliance on AI. Manuscript under review.
 
 Components
 ----------
@@ -28,6 +27,8 @@ Components
 
 import warnings
 import numpy as np
+
+from . import model as _model
 import pandas as pd
 from dataclasses import dataclass
 from typing import Optional
@@ -73,159 +74,131 @@ def classify_trials(ai_recommendation, human_decision, ground_truth) -> pd.Serie
 
 # ── Component 2: Update Function ─────────────────────────────────────────────
 
+def _model_params(params):
+    """Map this module's parameter names onto the canonical model's.
+
+    Both spellings are accepted: the original `alpha_A`/`alpha_B`/`alpha_C`
+    and the canonical `a_A`/`a_B`/`b_B`/`a_C`. Anything absent falls back to
+    the canonical defaults.
+    """
+    p = dict(_model.default_params())
+    alias = {'alpha_A': 'a_A', 'alpha_B': 'a_B', 'beta_B': 'b_B',
+             'alpha_C': 'a_C', 'c_context': 'c_ctx'}
+    for k, v in (params or {}).items():
+        if k == 'eps':
+            continue
+        p[alias.get(k, k)] = v
+    # Type B raises Res at its own rate; if only alpha_B was given, reuse it,
+    # which is what the original single-rate parameterisation assumed.
+    if params and 'alpha_B' in params and 'beta_B' not in params \
+            and 'b_B' not in params:
+        p['b_B'] = params['alpha_B']
+    return p
+
+
 def trace_update(F, Res, trial_type, params):
     """
     Apply one TRACE update step (Component 2).
+
+    Updates are proportional to the distance from the relevant bound, so the
+    state cannot leave [0, 1] and no corner is absorbing:
+
+        A   F   += eps * alpha_A * (1 - F)
+        B   F   -= eps * alpha_B * F ;        Res += eps * beta_B * (1 - Res)
+        C   Res += eps * alpha_C * (1 - Res)
+        D   F   -= eps * gamma_D * alpha_A * F ;
+            Res -= eps * delta_D * alpha_C * Res
 
     Parameters
     ----------
     F, Res : float in [0, 1]
         Current latent state.
     trial_type : str in {'A', 'B', 'C', 'D'}
-    params : dict with keys:
-        alpha_A  — reinforcement rate for Type A
-        alpha_B  — penalty rate for Type B
-        alpha_C  — reinforcement rate for Type C
-        gamma_D  — loss-aversion asymmetry weight (> 1)
-        delta_D  — cross-dimensional contamination from Type D
-        eps      — expertise update scale (< 1 for experts)
+    params : dict
+        alpha_A / a_A, alpha_B / a_B, beta_B / b_B, alpha_C / a_C,
+        gamma_D, delta_D, eps.
 
     Returns
     -------
     F_new, Res_new : float, both in [0, 1]
     """
-    aA  = params['alpha_A']
-    aB  = params['alpha_B']
-    aC  = params['alpha_C']
-    gD  = params['gamma_D']
-    dD  = params['delta_D']
-    eps = params['eps']
-
-    F_new, Res_new = F, Res
-
-    if trial_type == 'A':
-        F_new   = F + eps * aA
-        Res_new = Res                          # unaffected
-
-    elif trial_type == 'B':
-        F_new   = F   - eps * aB
-        Res_new = Res + eps * aB              # resistance confirmed
-
-    elif trial_type == 'C':
-        F_new   = F                            # unaffected
-        Res_new = Res + eps * aC
-
-    elif trial_type == 'D':
-        F_new   = F   - eps * gD * aA         # loss-aversion amplified
-        Res_new = Res - eps * dD * aC         # cross-dimensional contamination
-
-    return float(np.clip(F_new, 0, 1)), float(np.clip(Res_new, 0, 1))
+    if trial_type not in ('A', 'B', 'C', 'D'):
+        raise ValueError(f"unknown trial type {trial_type!r}")
+    p = _model_params(params)
+    eps = (params or {}).get('eps', 1.0)
+    ai_correct = trial_type in ('A', 'B')
+    followed = trial_type in ('A', 'D')
+    return _model._update(F, Res, ai_correct, followed, p, eps, rule='delta')
 
 
 # ── Component 3: Decision Function ───────────────────────────────────────────
 
-def trace_decision(F, Res, context=None):
+def trace_decision(F, Res, context=None, params=None):
     """
-    Map the latent state [F, Res] to a follow probability (Component 3).
+    Map the latent state [F, Res] to the two response rates (Component 3).
 
-    This implements the SDT-consistent decision function described in
-    Section 3.4. It is consistent with signal detection theory but not
-    formally derived from it.
+    The four trial types are the signal-detection confusion matrix, so the
+    decision function emits two correctness-conditioned rates rather than one
+    follow probability:
 
-    Discriminability
-    ----------------
-    d_prime(t) = (F(t) + Res(t)) / 2
+        d'(t) = kappa * (F + Res)
+        c(t)  = -eta * (F - Res) + c_ctx
+        hit   = P(follow | AI correct)   = Phi( d'/2 - c)
+        fa    = P(follow | AI incorrect) = Phi(-d'/2 - c)
 
-    High F + high Res → high discriminability (appropriately reliant user).
-    Low F  + low Res  → low discriminability  (disengaged user).
-    Imbalanced state  → intermediate discriminability.
+    RAIR is the hit rate and RSR is one minus the false-alarm rate, so the
+    field's two appropriateness measures are the model's response rates rather
+    than quantities computed afterwards from counts.
 
-    Response bias
-    -------------
-    c(t) = c_state(t) + c_ctx(t)
-    c_state(t) = -(F(t) - Res(t)) / 2    # directional bias from latent state
-    c_ctx(t)   = f(confidence, stakes, format)  # contextual modulation
-
-    High F relative to Res → liberal bias (negative c → more following).
-    High Res relative to F → conservative bias (positive c → more resistance).
-    F == Res               → no directional bias (c = 0).
-
-    Follow probability
-    ------------------
-    p(t) = Φ(d'(t) − c(t))
-    where Φ is the standard normal CDF.
+    A single follow probability would not do: with kappa = eta = 1/2 it reduces
+    to Phi(F - c_ctx), and Res(t) drops out of the readout entirely however the
+    update rules move it.
 
     Parameters
     ----------
     F, Res : float in [0, 1]
-        Current latent state.
     context : dict, optional
-        Contextual modulators:
-          confidence : float in [-1, 1]  (negative = low confidence → lower criterion)
-          stakes     : float in [-1, 1]  (positive = high stakes → raise criterion)
-          format     : float in [-1, 1]  (positive = uncertainty display → higher d')
-        Defaults to zero (no contextual modulation).
+        'stakes' and 'confidence' shift the criterion; 'format' shifts
+        discriminability.
+    params : dict, optional
+        kappa, eta, c_ctx. Defaults to the canonical values.
 
     Returns
     -------
-    p_follow : float in (0, 1)
-        Probability of following the AI recommendation on this trial.
-    d_prime  : float >= 0
-        Discriminability.
-    c        : float
-        Combined response criterion.
+    hit, fa : float
+        P(follow) when the AI is correct, and when it is not.
+    d_prime, c : float
     """
-    if context is None:
-        context = {'confidence': 0.0, 'stakes': 0.0, 'format': 0.0}
-
-    # Discriminability — mean of both latent dimensions
-    # High F + high Res → high discriminability (appropriately reliant)
-    # Low F  + low Res  → low discriminability  (disengaged)
-    # Imbalanced (high F, low Res or vice versa) → intermediate
-    d_prime = (F + Res) / 2.0
-
-    # Presentation format can improve discriminability
-    d_prime_eff = float(np.clip(d_prime + context.get('format', 0.0), 0.0, 1.0))
-
-    # Response bias — signed difference between dimensions
-    # High F relative to Res → liberal bias (negative c → more following)
-    # High Res relative to F → conservative bias (positive c → more resistance)
-    # F == Res → no directional bias (c = 0)
-    c_state = -(F - Res) / 2.0
-
-    # Contextual criterion shift
-    # High confidence → lower threshold (more following)
-    # High stakes     → higher threshold (more caution)
-    c_ctx = (context.get('stakes', 0.0) - context.get('confidence', 0.0)) * 0.5
-
-    c = c_state + c_ctx
-
-    # Follow probability via probit: p = Φ(d'(t) − c(t))
-    p_follow = float(norm.cdf(d_prime_eff - c))
-    p_follow = float(np.clip(p_follow, 1e-6, 1 - 1e-6))
-
-    return p_follow, d_prime_eff, c
+    ctx = context or {}
+    p = _model_params(params)
+    p['c_ctx'] = p.get('c_ctx', 0.0) + \
+        (ctx.get('stakes', 0.0) - ctx.get('confidence', 0.0)) * 0.5
+    d_prime = p['kappa'] * (F + Res) + ctx.get('format', 0.0)
+    c = -p['eta'] * (F - Res) + p['c_ctx']
+    hit = _model._Phi(0.5 * d_prime - c)
+    fa = _model._Phi(-0.5 * d_prime - c)
+    return float(hit), float(fa), float(d_prime), float(c)
 
 
-def generate_decision(F, Res, context=None, rng=None):
+def generate_decision(F, Res, ai_correct, context=None, rng=None, params=None):
     """
     Generate a binary follow/resist decision from the latent state.
 
-    Parameters
-    ----------
-    F, Res : float in [0, 1]
-    context : dict, optional  (see trace_decision)
-    rng : numpy RandomGenerator, optional
+    `ai_correct` is required: the response rate differs by whether the advice
+    is correct, and that is a property of the trial the experimenter sets, not
+    of the participant. The choice is emitted here; the trial type follows from
+    it afterwards.
 
     Returns
     -------
-    decision : int  (1 = follow, 0 = resist)
+    decision : int  (1 = followed the advice, 0 = resisted it)
     p_follow : float
     """
     if rng is None:
         rng = np.random.default_rng()
-    p_follow, _, _ = trace_decision(F, Res, context)
-    return int(rng.random() < p_follow), p_follow
+    hit, fa, _, _ = trace_decision(F, Res, context, params)
+    p_follow = hit if ai_correct else fa
+    return int(rng.random() < p_follow), float(p_follow)
 
 
 # ── Component 4: Transfer Function ───────────────────────────────────────────
@@ -311,18 +284,22 @@ def run_full_trace(
     for t in range(T):
         ctx = context_sequence[t]
 
-        # Component 3: generate decision
-        decision, p_follow = generate_decision(F, Res, context=ctx, rng=rng)
-        _, d_prime, c      = trace_decision(F, Res, context=ctx)
+        # Whether the advice is correct is a property of the trial, fixed by
+        # the design and known before the participant responds.
+        ai_correct = bool(ai[t] == gt[t])
 
-        # Classify trial outcome
-        ai_correct    = (ai[t] == gt[t])
-        human_follows = (decision == ai[t])
+        # Component 3: emit the choice. The trial type is classified only
+        # afterwards, because it is defined by the choice.
+        decision, p_follow = generate_decision(
+            F, Res, ai_correct, context=ctx, rng=rng, params=params)
+        _, _, d_prime, c = trace_decision(F, Res, context=ctx, params=params)
 
-        if   ai_correct  and     human_follows: tt = 'A'
-        elif ai_correct  and not human_follows: tt = 'B'
+        human_follows = bool(decision)
+
+        if   ai_correct     and     human_follows: tt = 'A'
+        elif ai_correct     and not human_follows: tt = 'B'
         elif not ai_correct and not human_follows: tt = 'C'
-        else:                                   tt = 'D'
+        else:                                      tt = 'D'
 
         rows.append({
             'trial':     t + 1,
@@ -482,10 +459,21 @@ def get_quadrant(rair, rsr):
 
 
 DEFAULT_PARAMS = {
+    # update function (Component 2)
     'alpha_A': 0.04,
     'alpha_B': 0.03,
+    'beta_B':  0.03,
     'alpha_C': 0.04,
     'gamma_D': 1.80,
     'delta_D': 0.50,
     'eps':     1.00,
+    # decision function (Component 3)
+    'kappa':   1.60,
+    'eta':     0.90,
+    'c_ctx':   0.10,
 }
+
+# gamma_D is a free positive parameter, not a constrained one. The model
+# predicts gamma_D > 1; fitted to human data in the accompanying paper it is
+# estimated near 0.2, with 1 excluded. The default above is the predicted
+# value and is used for simulation, not as an estimate.
