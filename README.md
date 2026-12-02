@@ -255,20 +255,17 @@ for participant-level quantities until they are.
  
 ---
  
-## Reproducing the Paper's Simulations
+## Simulations of the update function
  
 ```bash
-python trace_simulation.py
+python trace_sim.py
 ```
  
-Generates four figures corresponding to Section 4 of the paper:
- 
-| Output | Content |
-|--------|---------|
-| `sim1_anchoring_primacy` | P2 — early vs late errors, mean session F |
-| `sim2_asymmetric_updating` | P1 — asymmetry across γ_D = 1.0 to 2.5 |
-| `sim3_cross_context_transfer` | P4 — carry-over as a function of λ |
-| `sim4_parameter_recovery` | Recovery at T = 40 plus minimum session length |
+Writes its figures to the working directory; they are not kept under version
+control. These simulations exercise Component 2 over supplied trial sequences
+and illustrate the dynamics behind P2 and P4, which the paper reports as
+simulation only, since the dataset it fits contains neither a manipulation of
+error position nor a second context.
  
 **Note on P3.** The selective intervention prediction is deliberately *not*
 simulated. Setting γ_D lower and observing that F degrades less restates the
@@ -280,17 +277,19 @@ See Section 4.1 of the paper.
  
 ## Model Predictions
  
-TRACE generates five testable predictions. The two most directly testable
-from existing data are:
+TRACE generates five predictions. Two bear directly on data of the kind
+`analysis/` fits:
  
-- **P1 (Asymmetric degradation):** `asymmetry_ratio > 1` for lay users,
-  approaching 1 for domain experts.
-- **P2 (Sequence primacy):** Early Type D errors produce a larger
+- **P1 (Asymmetric degradation):** over-reliance errors should damage the
+  following tendency faster than confirming successes build it, so
+  `gamma_D > 1`. *This prediction is not supported.* Fitted to the data in
+  `analysis/`, gamma_D is estimated at 0.200 with 1 excluded at
+  p = 3e-7; the asymmetry appears instead on the resistance dimension, which
+  moves roughly four times as far after an over-reliance error.
+- **P2 (Sequence primacy):** early Type D errors should produce a larger
   **cumulative** RAIR deficit than identical errors occurring later, measured
-  as mean session RAIR (the average of RAIR(t) across all trials). Final RAIR
-  may partially converge as the trajectory recovers; the cumulative measure
-  captures time spent in a disrupted reliance state.
-See `examples/trace_example.ipynb` for worked code testing both.
+  as mean session RAIR. Untested against human data, since the dataset
+  randomises error position.
  
 ---
  
